@@ -280,40 +280,62 @@ sleep 0.2
 [ "$(tmux -L "$SOCK" display-message -t "$p_re" -p '#{pane_pipe}')" = "1" ] || fail "stale state broke recreated session"
 pass "rolling, output-only, and kill/recreate toggle verified"
 
-echo "=== 8. Real PTY popup menu (C-b M-l -> P) ==="
+echo "=== 8. Stateful UI: menu (C-b M-l -> P), status, toggle-opt, stop-session ==="
 python3 - <<PYEOF
-import os, pty, select, shutil, subprocess, tempfile, time
+import fcntl, os, pty, select, shutil, struct, subprocess, tempfile, termios, time
 tmp = tempfile.mkdtemp()
 sock = f"tmux-log-pty-{os.getpid()}"
 env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
 env["TERM"] = "xterm-256color"
-subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "m", "-x", "100", "-y", "30"], env=env, check=True)
+subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "m", "-x", "100", "-y", "35"], env=env, check=True)
 subprocess.run(["tmux", "-L", sock, "set-option", "-g", "@logging-path", tmp], env=env, check=True)
 subprocess.run(["tmux", "-L", sock, "run-shell", "$PLUGIN"], env=env, check=True)
 pid, fd = pty.fork()
 if pid == 0:
     os.execvpe("tmux", ["tmux", "-L", sock, "attach-session", "-t", "m"], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 100, 0, 0))
+def drain(dur=0.45):
+    time.sleep(dur)
+    out = b""
+    while select.select([fd], [], [], 0.1)[0]:
+        try:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            out += chunk
+        except OSError:
+            break
+    return out
 time.sleep(0.5)
 os.write(fd, b"\x02\x1bl")
-time.sleep(0.5)
-out = b""
-while select.select([fd], [], [], 0.1)[0]:
-    try:
-        chunk = os.read(fd, 8192)
-        if not chunk:
-            break
-        out += chunk
-    except OSError:
-        break
-assert b"Toggle live log" in out and b"Log whole session" in out, "menu did not render"
+out_off = drain()
+assert "Start live log".encode() in out_off and b"Log whole session" in out_off and b"Timestamps" in out_off, f"off menu bad: {out_off[-400:]!r}"
 os.write(fd, b"P")
 time.sleep(0.5)
 pipe = subprocess.check_output(["tmux", "-L", sock, "display-message", "-t", "%0", "-p", "#{pane_pipe}"], env=env, text=True).strip()
+assert pipe == "1", f"expected pane_pipe=1, got {pipe!r}"
+
+# Open menu again while recording -> must show Stop live log and active filename
+os.write(fd, b"\x02\x1bl")
+out_on = drain()
+assert "Stop live log".encode() in out_on and b"tmux-m-" in out_on and b"REC" in out_on, f"on menu bad: {out_on[-400:]!r}"
+os.write(fd, b"\x1b")  # close menu
+time.sleep(0.2)
+
+# Verify status, toggle-opt, and stop-session
+st = subprocess.check_output(["$TL", "status", "%0"], env={**env, "TMUX": subprocess.check_output(["tmux", "-L", sock, "display-message", "-p", "#{socket_path},#{pid},0"], env=env, text=True).strip()}, text=True)
+assert "RECORDING" in st and "tmux-m-" in st, st
+subprocess.run(["$TL", "toggle-opt", "%0", "timestamps"], env={**env, "TMUX": subprocess.check_output(["tmux", "-L", sock, "display-message", "-p", "#{socket_path},#{pid},0"], env=env, text=True).strip()}, check=True)
+ts_val = subprocess.check_output(["tmux", "-L", sock, "show-option", "-t", "m", "-qv", "@tmux-log-timestamps"], env=env, text=True).strip()
+assert ts_val == "1", ts_val
+subprocess.run(["$TL", "stop-session", "%0"], env={**env, "TMUX": subprocess.check_output(["tmux", "-L", sock, "display-message", "-p", "#{socket_path},#{pid},0"], env=env, text=True).strip()}, check=True)
+pipe2 = subprocess.check_output(["tmux", "-L", sock, "display-message", "-t", "%0", "-p", "#{pane_pipe}"], env=env, text=True).strip()
+assert pipe2 == "0", f"expected pane_pipe=0 after stop-session, got {pipe2!r}"
+
 subprocess.run(["tmux", "-L", sock, "kill-server"], env=env, check=False)
 os.close(fd)
 shutil.rmtree(tmp)
-assert pipe == "1", f"expected pane_pipe=1, got {pipe!r}"
 PYEOF
-pass "real PTY menu C-b M-l -> P started logging"
+pass "stateful UI menu (OFF/ON), status, toggle-opt, and stop-session verified"
 
 echo "ALL TESTS PASSED"

@@ -57,10 +57,11 @@ run-shell ~/.config/tmux/plugins/tmux-log/tmux-log.tmux
 
 ### Status bar recording indicator (optional)
 
-Zero-process native tmux format:
+Zero-process native tmux format (note: do **not** put an unescaped comma inside `#{?...}` — use `#[fg=#f38ba8]#[bold]` instead of `#[fg=#f38ba8,bold]`, or tmux silently drops `REC`!):
 
 ```tmux
-set -g status-left '#S #{?#{==:#{pane_pipe},1},#[fg=#f38ba8,bold] REC ,}'
+set -g status-left-length 80
+set -g status-left '#S #{?#{==:#{pane_pipe},1},#[fg=#f38ba8]#[bold]⏺ REC ,}'
 ```
 
 ## Default Keybindings

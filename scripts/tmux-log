@@ -5,7 +5,7 @@ umask 077
 # tmux-log: clean, secure, self-contained tmux pane logger.
 #
 # Usage:
-#   tmux-log <toggle|start|stop|window|session|tail|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]
+#   tmux-log <toggle|start|stop|window|session|stop-session|tail|status|toggle-opt|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
@@ -275,7 +275,8 @@ start_logging() {
     tmux pipe-pane "${TOPT[@]}" "$pipe_cmd"
     tmux set-option -pq "${TOPT[@]}" @tmux_log_file "$file"
     tmux set-option -pq "${TOPT[@]}" @tmux_log_mode "$mode"
-    msg "Started logging to ${file}"
+    tmux refresh-client -S 2>/dev/null || true
+    msg "● REC → ${file##*/}"
 }
 
 stop_logging() {
@@ -283,7 +284,8 @@ stop_logging() {
     if ! is_piping; then
         tmux set-option -pqu "${TOPT[@]}" @tmux_log_file 2>/dev/null || true
         tmux set-option -pqu "${TOPT[@]}" @tmux_log_mode 2>/dev/null || true
-        msg "Pane is not currently logging"
+        tmux refresh-client -S 2>/dev/null || true
+        msg "○ Not currently logging"
         return 0
     fi
     file=$(tmux display-message "${TOPT[@]}" -p '#{@tmux_log_file}' 2>/dev/null || true)
@@ -296,7 +298,89 @@ stop_logging() {
     fi
     tmux set-option -pqu "${TOPT[@]}" @tmux_log_file 2>/dev/null || true
     tmux set-option -pqu "${TOPT[@]}" @tmux_log_mode 2>/dev/null || true
-    msg "Ended logging"
+    tmux refresh-client -S 2>/dev/null || true
+    if [ -n "$file" ]; then
+        msg "■ STOPPED → ${file##*/}"
+    else
+        msg "■ STOPPED"
+    fi
+}
+
+stop_session_logging() {
+    local panes p stopped=0
+    panes=$(tmux list-panes -s "${TOPT[@]}" -F '#{pane_id}')
+    for p in $panes; do
+        if is_piping "$p"; then
+            "$SELF" stop "$p" >/dev/null
+            stopped=$((stopped + 1))
+        fi
+    done
+    tmux refresh-client -S 2>/dev/null || true
+    msg "■ Stopped logging on ${stopped} pane(s) in session"
+}
+
+toggle_mode_opt() {
+    local key="$1" opt sess cur next label
+    case "$key" in
+    timestamps) opt="@tmux-log-timestamps" label="Timestamps" ;;
+    redact) opt="@tmux-log-redact" label="Redact secrets" ;;
+    rolling) opt="@tmux-log-rolling" label="Rolling mode" ;;
+    output-only) opt="@tmux-log-output-only" label="Output-only" ;;
+    color) opt="@tmux-log-color" label="Color snapshots" ;;
+    *)
+        echo "unknown mode option: $key" >&2
+        exit 1
+        ;;
+    esac
+    sess=$(tmux display-message "${TOPT[@]}" -p '#{session_name}')
+    cur=$(get_opt "$opt" "0")
+    if [ "$cur" = "1" ]; then
+        next="0"
+        tmux set-option -t "$sess" "$opt" "0"
+        msg "${label}: OFF (session ${sess})"
+    else
+        next="1"
+        tmux set-option -t "$sess" "$opt" "1"
+        msg "${label}: ON (session ${sess} — applies to new logs)"
+    fi
+    : "$next"
+}
+
+show_status() {
+    local sess win pane active_count file size="0" lines="0" state="○ NOT RECORDING"
+    sess=$(tmux display-message "${TOPT[@]}" -p '#{session_name}')
+    win=$(tmux display-message "${TOPT[@]}" -p '#{window_index}')
+    pane=$(tmux display-message "${TOPT[@]}" -p '#{pane_index}')
+    active_count=$(tmux list-panes -s "${TOPT[@]}" -F '#{pane_pipe}' 2>/dev/null | awk '$1 == 1 { c++ } END { print c + 0 }')
+
+    if is_piping; then
+        state="● RECORDING"
+        file=$(tmux display-message "${TOPT[@]}" -p '#{@tmux_log_file}' 2>/dev/null || true)
+        if [ -n "$file" ] && [ -f "$file" ]; then
+            size=$(wc -c <"$file" | tr -d ' ')
+            lines=$(wc -l <"$file" | tr -d ' ')
+        fi
+    else
+        file="(none)"
+    fi
+
+    printf '\n  tmux-log status\n'
+    printf '  ─────────────────────────────────────────\n'
+    printf '  Pane       : %s  %s.%s\n' "$sess" "$win" "$pane"
+    printf '  State      : %s\n' "$state"
+    printf '  Active     : %s pane(s) logging in session\n' "$active_count"
+    printf '  File       : %s\n' "$file"
+    if [ "$file" != "(none)" ]; then
+        printf '  Size/Lines : %s bytes, %s lines\n' "$size" "$lines"
+    fi
+    printf '  Log dir    : %s\n' "$(expand_dir "$(get_opt "@logging-path" "$HOME/logs/tmux")")"
+    printf '  Modes      : timestamps=%s  redact=%s  rolling=%s  output-only=%s  color=%s  auto=%s\n\n' \
+        "$(get_opt "@tmux-log-timestamps" "0")" \
+        "$(get_opt "@tmux-log-redact" "0")" \
+        "$(get_opt "@tmux-log-rolling" "0")" \
+        "$(get_opt "@tmux-log-output-only" "0")" \
+        "$(get_opt "@tmux-log-color" "0")" \
+        "$(get_opt "@tmux-log-auto" "0")"
 }
 
 save_history() {
@@ -304,14 +388,14 @@ save_history() {
     file=$(make_log_file "tmux-history" "@save-complete-history-path" "" "$label")
     limit=$(tmux display-message "${TOPT[@]}" -p '#{history_limit}')
     write_snapshot "$file" -J -S "-${limit}" -p
-    msg "History saved to ${file}"
+    msg "Saved history → ${file##*/}"
 }
 
 save_screen() {
     local file
     file=$(make_log_file "tmux-screen-capture" "@screen-capture-path")
     write_snapshot "$file" -J -p
-    msg "Screen capture saved to ${file}"
+    msg "Saved screen → ${file##*/}"
 }
 
 log_panes_list() {
@@ -563,26 +647,62 @@ prune_logs() {
     fi
 }
 
+flag_badge() {
+    if [ "$(get_opt "$1" "0")" = "1" ]; then
+        printf 'ON'
+    else
+        printf 'OFF'
+    fi
+}
+
 show_menu() {
-    local p="$TARGET_PANE" qself
+    local p="$TARGET_PANE" qself title toggle_label active_count cur_file
     [ -n "$p" ] || p='#{pane_id}'
     qself=$(sq "$SELF")
-    tmux display-menu -T "Logging" \
-        "Toggle live log" P "run-shell \"${qself} toggle '${p}'\"" \
-        "Log whole window" w "run-shell \"${qself} window '${p}'\"" \
-        "Log whole session" s "run-shell \"${qself} session '${p}'\"" \
-        "Tail live log" t "run-shell \"${qself} tail '${p}'\"" \
-        "" \
-        "Save screen capture" p "run-shell \"${qself} screen '${p}'\"" \
-        "Save full history" H "run-shell \"${qself} history '${p}'\"" \
-        "Save labeled snapshot" S "command-prompt -p 'Snapshot label:' \"set-option -gq @tmux_log_label %%% ; run-shell \\\"${qself} label '${p}'\\\"\"" \
-        "" \
-        "Search logs" / "display-popup -b rounded -w 90% -h 80% -E \"${qself} search '${p}'\"" \
-        "Copy newest log" y "run-shell \"${qself} copy '${p}'\"" \
-        "Compress finished logs" z "run-shell \"${qself} compress '${p}'\"" \
-        "Prune old logs" d "run-shell \"${qself} prune '${p}'\"" \
-        "" \
+    active_count=$(tmux list-panes -s "${TOPT[@]}" -F '#{pane_pipe}' 2>/dev/null | awk '$1 == 1 { c++ } END { print c + 0 }')
+
+    if is_piping; then
+        title="Logging  ● REC (${active_count})"
+        toggle_label="■ Stop live log"
+        cur_file=$(tmux display-message "${TOPT[@]}" -p '#{@tmux_log_file}' 2>/dev/null || true)
+        cur_file="${cur_file##*/}"
+    else
+        title="Logging  ○ OFF (${active_count} active)"
+        toggle_label="● Start live log"
+        cur_file=""
+    fi
+
+    local -a items=()
+    if [ -n "$cur_file" ]; then
+        # Trim long filenames cleanly so the popup stays compact; leading '-' dims it as a non-selectable label
+        [ "${#cur_file}" -gt 38 ] && cur_file="…${cur_file: -37}"
+        items+=("-  ${cur_file}" "" "")
+    fi
+    items+=(
+        "$toggle_label" P "run-shell \"${qself} toggle '${p}'\""
+        "Log whole window" w "run-shell \"${qself} window '${p}'\""
+        "Log whole session" s "run-shell \"${qself} session '${p}'\""
+        "Stop session logs (${active_count})" x "run-shell \"${qself} stop-session '${p}'\""
+        "Tail live log" t "run-shell \"${qself} tail '${p}'\""
+        ""
+        "Save screen capture" p "run-shell \"${qself} screen '${p}'\""
+        "Save full history" H "run-shell \"${qself} history '${p}'\""
+        "Save labeled snapshot" S "command-prompt -p 'Snapshot label:' \"set-option -gq @tmux_log_label %%% ; run-shell \\\"${qself} label '${p}'\\\"\""
+        ""
+        "Search logs" / "display-popup -b rounded -w 90% -h 80% -E \"${qself} search '${p}'\""
+        "Copy newest log" y "run-shell \"${qself} copy '${p}'\""
+        "Compress finished logs" z "run-shell \"${qself} compress '${p}'\""
+        "Prune old logs" d "run-shell \"${qself} prune '${p}'\""
+        ""
+        "Timestamps  [$(flag_badge "@tmux-log-timestamps")]" T "run-shell \"${qself} toggle-opt '${p}' timestamps\""
+        "Redact      [$(flag_badge "@tmux-log-redact")]" R "run-shell \"${qself} toggle-opt '${p}' redact\""
+        "Rolling     [$(flag_badge "@tmux-log-rolling")]" r "run-shell \"${qself} toggle-opt '${p}' rolling\""
+        "Output-only [$(flag_badge "@tmux-log-output-only")]" o "run-shell \"${qself} toggle-opt '${p}' output-only\""
+        ""
+        "Status & log info" i "display-popup -b rounded -w 76 -h 14 -E \"${qself} status '${p}'; printf '  Press Enter to close...'; read -r _\""
         "Clear pane history" c "run-shell \"${qself} clear '${p}'\""
+    )
+    tmux display-menu -T "$title" -- "${items[@]}"
 }
 
 case "$ACTION" in
@@ -619,6 +739,15 @@ window)
     ;;
 session)
     log_panes_list "Session" "-s"
+    ;;
+stop-session)
+    stop_session_logging
+    ;;
+status)
+    show_status
+    ;;
+toggle-opt)
+    toggle_mode_opt "$EXTRA_ARG"
     ;;
 tail)
     tail_log
@@ -657,7 +786,7 @@ clear)
     msg "Pane history cleared!"
     ;;
 *)
-    echo "Usage: $(basename "$0") <toggle|start|stop|window|session|tail|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]" >&2
+    echo "Usage: $(basename "$0") <toggle|start|stop|window|session|stop-session|tail|status|toggle-opt|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]" >&2
     exit 1
     ;;
 esac

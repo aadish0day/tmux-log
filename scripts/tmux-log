@@ -20,9 +20,16 @@ TOPT=()
 
 DEFAULT_PROMPT_PATTERN='^[[:space:]]*[#$%>❯]'
 
+# Double '#' so tmux does not expand #{...} formats in paths/messages
+esc_tmux() {
+    printf '%s' "${1//#/##}"
+}
+
 msg() {
-    tmux display-message "${TOPT[@]}" -d 4000 "$1" 2>/dev/null ||
-        tmux display-message "${TOPT[@]}" "$1" 2>/dev/null || true
+    local text
+    text=$(esc_tmux "$1")
+    tmux display-message "${TOPT[@]}" -d 4000 "$text" 2>/dev/null ||
+        tmux display-message "${TOPT[@]}" "$text" 2>/dev/null || true
 }
 
 # Single-quote a string for safe embedding inside a shell command
@@ -30,14 +37,20 @@ sq() {
     printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
-# Double '#' so tmux pipe-pane does not expand #{...} formats in paths/commands
-esc_tmux() {
-    printf '%s' "${1//#/##}"
-}
-
 # Keep only safe filename characters [A-Za-z0-9._-]
 sanitize() {
     printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-\+/-/g; s/^[.-]*//; s/[.-]*$//'
+}
+
+# Expand leading ~ or ~/ to $HOME (tmux display-message does not expand ~)
+expand_dir() {
+    local dir="$1"
+    # shellcheck disable=SC2088
+    case "$dir" in
+    "~") dir="$HOME" ;;
+    "~/"*) dir="${HOME}/${dir:2}" ;;
+    esac
+    tmux display-message "${TOPT[@]}" -p "$dir"
 }
 
 # Portable file modification time in epoch seconds (GNU stat, BSD stat, python3 fallback)
@@ -68,10 +81,23 @@ get_log_dir() {
     else
         dir=$(get_opt "$opt_name" "$HOME/logs/tmux")
     fi
-    dir=$(tmux display-message "${TOPT[@]}" -p "$dir")
+    dir=$(expand_dir "$dir")
     mkdir -p "$dir"
     chmod 700 "$dir"
     printf '%s\n' "${dir%/}"
+}
+
+# Collect unique configured log directories (supports separate snapshot dirs)
+get_all_log_dirs() {
+    local opt dir seen=""
+    for opt in "@logging-path" "@screen-capture-path" "@save-complete-history-path"; do
+        dir=$(get_log_dir "$opt")
+        case $'\n'"$seen"$'\n' in
+        *$'\n'"$dir"$'\n'*) continue ;;
+        esac
+        seen="${seen}${seen:+$'\n'}${dir}"
+        printf '%s\n' "$dir"
+    done
 }
 
 is_piping() {
@@ -100,6 +126,17 @@ session_matches_auto_pattern() {
         esac
     done
     IFS="$old_ifs"
+    return 1
+}
+
+# Parse "<file>:<line>:<text>" safely even when <file> or <text> contains ':'
+parse_match() {
+    local match="$1"
+    if [[ "$match" =~ ^(.+\.log(\.gz)?):([0-9]+): ]]; then
+        MATCH_FILE="${BASH_REMATCH[1]}"
+        MATCH_LINE="${BASH_REMATCH[3]}"
+        return 0
+    fi
     return 1
 }
 
@@ -214,17 +251,20 @@ start_logging() {
         return 0
     fi
 
-    local file qfile py af pipe_cmd filter_flags=""
+    local file qfile py af pipe_cmd filter_flags="" mode="fallback"
     file=$(make_live_log_file "$override_dir")
     qfile=$(sq "$file")
 
     [ "$(get_opt "@tmux-log-timestamps" "0")" = "1" ] && filter_flags="${filter_flags} --timestamps"
     [ "$(get_opt "@tmux-log-redact" "0")" = "1" ] && filter_flags="${filter_flags} --redact"
+    [ "$(get_opt "@tmux-log-banner" "1")" = "1" ] && filter_flags="${filter_flags} --end-banner"
+    [ "$(get_opt "@tmux-log-collapse-blanks" "0")" = "1" ] && filter_flags="${filter_flags} --collapse-blanks"
 
     write_banner "$file" "start"
 
     if [ -r "$FILTER_PY" ] && py=$(command -v python3 2>/dev/null); then
         pipe_cmd="umask 077; exec $(sq "$py") -u $(sq "$FILTER_PY")${filter_flags} >> ${qfile}"
+        mode="python"
     elif af=$(command -v ansifilter 2>/dev/null); then
         pipe_cmd="umask 077; exec sed -u 's/\x1B[=>]//g' | $(sq "$af") >> ${qfile}"
     else
@@ -234,24 +274,28 @@ start_logging() {
     pipe_cmd=$(esc_tmux "$pipe_cmd")
     tmux pipe-pane "${TOPT[@]}" "$pipe_cmd"
     tmux set-option -pq "${TOPT[@]}" @tmux_log_file "$file"
+    tmux set-option -pq "${TOPT[@]}" @tmux_log_mode "$mode"
     msg "Started logging to ${file}"
 }
 
 stop_logging() {
-    local file
+    local file mode
     if ! is_piping; then
         tmux set-option -pqu "${TOPT[@]}" @tmux_log_file 2>/dev/null || true
+        tmux set-option -pqu "${TOPT[@]}" @tmux_log_mode 2>/dev/null || true
         msg "Pane is not currently logging"
         return 0
     fi
     file=$(tmux display-message "${TOPT[@]}" -p '#{@tmux_log_file}' 2>/dev/null || true)
+    mode=$(tmux display-message "${TOPT[@]}" -p '#{@tmux_log_mode}' 2>/dev/null || true)
     tmux pipe-pane "${TOPT[@]}"
-    if [ -n "$file" ]; then
-        # Brief pause so the closing filter process flushes its final buffer first
+    # In python mode, filter.py emits the end banner itself after flushing on EOF/SIGTERM (race-free).
+    if [ "$mode" != "python" ] && [ -n "$file" ]; then
         sleep 0.05
         write_banner "$file" "end"
     fi
     tmux set-option -pqu "${TOPT[@]}" @tmux_log_file 2>/dev/null || true
+    tmux set-option -pqu "${TOPT[@]}" @tmux_log_mode 2>/dev/null || true
     msg "Ended logging"
 }
 
@@ -314,26 +358,59 @@ is_active_log() {
     return 1
 }
 
-# Preview helper invoked by fzf --preview: shows +/-5 lines around match
+# Preview helper invoked by fzf --preview: supports .log and .log.gz, safe with ':' in path
 preview_match() {
-    local match="$1" file rest line
-    [ -n "$match" ] || return 0
-    file="${match%%:*}"
-    rest="${match#*:}"
-    line="${rest%%:*}"
-    if [[ "$line" =~ ^[0-9]+$ ]] && [ -f "$file" ]; then
-        awk -v target="$line" '
+    local match="$1" MATCH_FILE="" MATCH_LINE=""
+    parse_match "$match" || return 0
+    [ -f "$MATCH_FILE" ] || return 0
+    if [[ "$MATCH_FILE" == *.gz ]]; then
+        gzip -dc -- "$MATCH_FILE" 2>/dev/null | awk -v target="$MATCH_LINE" '
             NR >= target - 5 && NR <= target + 5 {
                 mark = (NR == target) ? ">" : " "
                 printf "%s %5d | %s\n", mark, NR, $0
             }
-        ' "$file"
+        '
+    else
+        awk -v target="$MATCH_LINE" '
+            NR >= target - 5 && NR <= target + 5 {
+                mark = (NR == target) ? ">" : " "
+                printf "%s %5d | %s\n", mark, NR, $0
+            }
+        ' "$MATCH_FILE"
+    fi
+}
+
+search_dir_hits() {
+    local dir="$1" pattern="$2"
+    if command -v rg >/dev/null 2>&1; then
+        if [ -n "$pattern" ]; then
+            rg -z --no-heading --line-number --color=never --glob '*.log' --glob '*.log.gz' --fixed-strings -- "$pattern" "$dir" 2>/dev/null || true
+        else
+            rg -z --no-heading --line-number --color=never --glob '*.log' --glob '*.log.gz' -- '.' "$dir" 2>/dev/null || true
+        fi
+    else
+        if [ -n "$pattern" ]; then
+            grep -rnH --include='*.log' -F -- "$pattern" "$dir" 2>/dev/null || true
+        else
+            grep -rnH --include='*.log' -- '.' "$dir" 2>/dev/null || true
+        fi
+        if command -v zgrep >/dev/null 2>&1; then
+            local gz
+            while IFS= read -r gz; do
+                [ -n "$gz" ] || continue
+                if [ -n "$pattern" ]; then
+                    zgrep -nH -F -- "$pattern" "$gz" 2>/dev/null || true
+                else
+                    zgrep -nH -- '.' "$gz" 2>/dev/null || true
+                fi
+            done < <(find "$dir" -maxdepth 1 -type f -name '*.log.gz' 2>/dev/null | sort)
+        fi
     fi
 }
 
 search_logs() {
-    local pattern="${1:-}" dir match file rest line pager results qself
-    dir=$(get_log_dir "@logging-path")
+    local pattern="${1:-}" dir match MATCH_FILE="" MATCH_LINE="" pager_str qself results="" dir_hits
+    local -a dirs=() pager_cmd=()
 
     if ! command -v fzf >/dev/null 2>&1; then
         echo "missing dependency: fzf" >&2
@@ -341,76 +418,72 @@ search_logs() {
         exit 1
     fi
 
-    local -a hits
-    if command -v rg >/dev/null 2>&1; then
-        if [ -n "$pattern" ]; then
-            hits=(rg --no-heading --line-number --color=never --glob '*.log' --fixed-strings -- "$pattern" "$dir")
-        else
-            hits=(rg --no-heading --line-number --color=never --glob '*.log' -- '.' "$dir")
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        dirs+=("$dir")
+        dir_hits=$(search_dir_hits "$dir" "$pattern")
+        if [ -n "$dir_hits" ]; then
+            results="${results}${results:+$'\n'}${dir_hits}"
         fi
-    else
-        if [ -n "$pattern" ]; then
-            hits=(grep -rnH --include='*.log' -F -- "$pattern" "$dir")
-        else
-            hits=(grep -rnH --include='*.log' -- '.' "$dir")
-        fi
-    fi
+    done < <(get_all_log_dirs)
 
-    results=$("${hits[@]}" 2>/dev/null || true)
     if [ -z "$results" ]; then
-        echo "No log matches in ${dir}"
+        echo "No log matches in ${dirs[*]}"
         sleep 1.5
         return 0
     fi
 
     qself=$(sq "$SELF")
     match=$(printf '%s\n' "$results" |
-        fzf --prompt="Search logs (${dir})> " \
+        fzf --prompt="Search logs> " \
             --layout=reverse --border \
             --preview "${qself} _preview {}" \
             --preview-window='down:40%:wrap' || true)
     [ -n "$match" ] || return 0
+    parse_match "$match" || return 0
+    [ -f "$MATCH_FILE" ] || return 0
 
-    file="${match%%:*}"
-    rest="${match#*:}"
-    line="${rest%%:*}"
-    pager="${PAGER:-less}"
+    pager_str="${PAGER:-less}"
+    read -r -a pager_cmd <<<"$pager_str"
+    if [ "${pager_cmd[0]##*/}" = "less" ]; then
+        pager_cmd+=(-R)
+    fi
 
-    if [[ "$line" =~ ^[0-9]+$ ]] && [ -f "$file" ]; then
-        if [ "$pager" = "less" ]; then
-            "$pager" -R "+${line}" -- "$file"
-        else
-            "$pager" "+${line}" -- "$file"
-        fi
+    if [[ "$MATCH_FILE" == *.gz ]]; then
+        gzip -dc -- "$MATCH_FILE" | "${pager_cmd[@]}" "+${MATCH_LINE}"
+    else
+        "${pager_cmd[@]}" "+${MATCH_LINE}" -- "$MATCH_FILE"
     fi
 }
 
-# Portable list of "<epoch_mtime> <path>" sorted oldest -> newest
+# Portable list of "<epoch_mtime> <path>" sorted oldest -> newest across all configured dirs
 list_logs_by_mtime() {
-    local dir="$1" include_gz="${2:-0}" f mt
+    local include_gz="${1:-0}" dir f mt
     local -a patterns=(-name '*.log')
     [ "$include_gz" = "1" ] && patterns=(-name '*.log' -o -name '*.log.gz')
 
-    while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        mt=$(file_mtime "$f")
-        printf '%s %s\n' "$mt" "$f"
-    done < <(find "$dir" -maxdepth 1 -type f \( "${patterns[@]}" \) 2>/dev/null) | sort -n
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            mt=$(file_mtime "$f")
+            printf '%s %s\n' "$mt" "$f"
+        done < <(find "$dir" -maxdepth 1 -type f \( "${patterns[@]}" \) 2>/dev/null)
+    done < <(get_all_log_dirs) | sort -n
 }
 
 copy_last_log() {
-    local dir newest
-    dir=$(get_log_dir "@logging-path")
-    newest=$(list_logs_by_mtime "$dir" 0 | tail -n 1 | cut -d' ' -f2- || true)
+    local newest
+    newest=$(list_logs_by_mtime 0 | tail -n 1 | cut -d' ' -f2- || true)
 
     if [ -z "$newest" ]; then
-        msg "No uncompressed logs in ${dir}"
+        msg "No uncompressed logs found"
         return 0
     fi
 
     tmux load-buffer -w - <"$newest" 2>/dev/null || tmux load-buffer - <"$newest"
-    if command -v wl-copy >/dev/null 2>&1; then
-        wl-copy <"$newest" 2>/dev/null || true
+    if command -v wl-copy >/dev/null 2>&1 && wl-copy <"$newest" 2>/dev/null; then
+        :
     elif command -v xclip >/dev/null 2>&1; then
         xclip -in -selection clipboard <"$newest" 2>/dev/null || true
     fi
@@ -419,18 +492,20 @@ copy_last_log() {
 
 compress_logs() {
     local dir active count=0 f
-    dir=$(get_log_dir "@logging-path")
     if ! command -v gzip >/dev/null 2>&1; then
         msg "missing dependency: gzip"
         return 1
     fi
 
     active=$(active_log_files)
-    while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        is_active_log "$f" "$active" && continue
-        gzip -- "$f" && count=$((count + 1))
-    done < <(find "$dir" -maxdepth 1 -type f -name '*.log' | sort)
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            is_active_log "$f" "$active" && continue
+            gzip -- "$f" && count=$((count + 1))
+        done < <(find "$dir" -maxdepth 1 -type f -name '*.log' | sort)
+    done < <(get_all_log_dirs)
 
     if [ "$count" -eq 1 ]; then
         msg "Compressed 1 log"
@@ -440,9 +515,8 @@ compress_logs() {
 }
 
 prune_logs() {
-    local dir days max now active count=0 mtime path age_days entry
+    local days max now active count=0 mtime path age_days entry
     local -a remaining=()
-    dir=$(get_log_dir "@logging-path")
     days=$(get_opt "@tmux-log-retain-days" "0")
     max=$(get_opt "@tmux-log-retain-max" "0")
 
@@ -472,7 +546,7 @@ prune_logs() {
             fi
         fi
         remaining+=("$path")
-    done < <(list_logs_by_mtime "$dir" 1)
+    done < <(list_logs_by_mtime 1)
 
     if [ "$max" -gt 0 ] && [ "${#remaining[@]}" -gt "$max" ]; then
         local drop=$((${#remaining[@]} - max)) i

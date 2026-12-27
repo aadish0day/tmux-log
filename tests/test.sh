@@ -65,25 +65,49 @@ fu.process("中a\x1b[3DX\r\n")     # 中(0..1) a(2), left 3 -> col 0, overwrite 
 fu.process("e\u0301\r\n")         # combining acute accent attached to 'e'
 assert buf_u.getvalue() == "X a\ne\u0301\n", repr(buf_u.getvalue())
 
-# Timestamps + secret redaction
+# Omitted VT100 params (\x1b[D, \x1b[C), CSI 1K, CSI X, CSI P on wide char
+buf_csi = io.StringIO()
+fc = StreamFilter(buf_csi)
+fc.process("abcd\x1b[D\x1b[DZ\r\n")       # abZd
+fc.process("hello\x1b[2D\x1b[1K!\r\n")    # col 3 erased 0..3 -> "   !o"
+fc.process("abcdef\x1b[4G\x1b[2X\r\n")    # "abc  f"
+fc.process("中a\x1b[2G\x1b[P\r\n")        # 1-indexed col 2 = 2nd half of 中 -> " a"
+assert buf_csi.getvalue() == "abZd\n   !o\nabc  f\n a\n", repr(buf_csi.getvalue())
+
+# Runaway unterminated OSC (>4096 bytes) must NOT stall filter forever
+buf_osc = io.StringIO()
+fo = StreamFilter(buf_osc)
+fo.process("\x1b]" + "A" * 5000)
+fo.process("AFTER_RUNAWAY\n")
+assert "AFTER_RUNAWAY\n" in buf_osc.getvalue(), repr(buf_osc.getvalue())
+
+# collapse_blanks keeps at most 1 blank line between output blocks (still drops leading PROMPT_SP)
+buf_cb = io.StringIO()
+fcb = StreamFilter(buf_cb, collapse_blanks=True)
+fcb.process("   \n\nHOST1\n\n\n\nHOST2\n")
+assert buf_cb.getvalue() == "HOST1\n\nHOST2\n", repr(buf_cb.getvalue())
+
+# Timestamps + secret redaction (including quoted spaces, Basic auth, env var prefixes)
 buf_s = io.StringIO()
 fs = StreamFilter(buf_s, timestamps=True, redact=True)
 fs.process(
     "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456\n"
+    "Authorization: Basic dXNlcjpwYXNz\n"
     "AWS=AKIAIOSFODNN7EXAMPLE\n"
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
     "GH=ghp_1234567890abcdefghij1234\n"
-    "password=supersecret\n"
+    'password="my secret pass"\n'
+    "DB_PASSWORD=topsecret\n"
 )
 lines = buf_s.getvalue().splitlines()
-assert len(lines) == 4, lines
+assert len(lines) == 7, lines
 for ln in lines:
     assert re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] ", ln), ln
-assert "eyJhbGci" not in buf_s.getvalue() and "[REDACTED]" in lines[0]
-assert "AKIAIOSFODNN7EXAMPLE" not in buf_s.getvalue() and "[REDACTED_AWS_KEY]" in lines[1]
-assert "ghp_1234567890" not in buf_s.getvalue() and "[REDACTED_GH_TOKEN]" in lines[2]
-assert "supersecret" not in buf_s.getvalue() and "[REDACTED]" in lines[3]
+for leaked in ("eyJhbGci", "dXNlcjpwYXNz", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI", "ghp_1234567890", "my secret pass", "topsecret"):
+    assert leaked not in buf_s.getvalue(), f"leaked {leaked!r} in {buf_s.getvalue()!r}"
+assert '"[REDACTED]"' in lines[5], lines[5]
 PYEOF
-pass "filter.py verified (splits, wide Unicode, combining marks, timestamps, redaction)"
+pass "filter.py verified (splits, unicode, CSI, OSC cap, collapse_blanks, timestamps, redaction)"
 
 echo "=== 3. @tmux-log-auto and @tmux-log-auto-pattern hooks ==="
 LOG_AUTO="$TMP_ROOT/auto logs#1"
@@ -129,10 +153,11 @@ tmux -L "$SOCK" run-shell "$TL screen '$p_on_split'"
 sleep 0.2
 [ "$(find "$LOG_AUTO" -name 'tmux-screen-capture-*.log' | wc -l)" -eq 2 ] || fail "same-second collision suffix failed"
 ! ls -A "$LOG_AUTO"/.tmux-log.* >/dev/null 2>&1 || fail "temp file leaked"
-# Verify end banner on stop
+# Verify end banner on stop (written by filter.py on EOF/SIGTERM, strictly after last line)
 tmux -L "$SOCK" run-shell "$TL stop '$p_on_win'"
+sleep 0.2
 f_win=$(find "$LOG_AUTO" -name 'tmux-sec-recon-1-0-*.log' | head -n1)
-if [ -z "$f_win" ] || ! grep -q '^=== tmux-log ended | ' "$f_win"; then fail "missing end banner"; fi
+if [ -z "$f_win" ] || ! tail -n 1 "$f_win" | grep -q '^=== tmux-log ended | '; then fail "missing trailing end banner in $f_win"; fi
 
 # Verify live --timestamps and --redact options through tmux-log
 TS_DIR="$TMP_ROOT/ts_logs"
@@ -170,7 +195,7 @@ prev=$("$TL" _preview "${cfile}:2:COLOR_MARK")
 printf '%s\n' "$prev" | grep -q '^>     2 |' || fail "preview helper output unexpected: $prev"
 pass "session action, _preview helper, and @tmux-log-color=1 verified"
 
-echo "=== 6. Label sanitization, copy, compress, prune (portable mtime) ==="
+echo "=== 6. Label sanitization, copy, compress, .log.gz search/preview, ':' paths, multi-dir, tilde, prune ==="
 # shellcheck disable=SC2016
 tmux -L "$SOCK" set-option -gq @tmux_log_label '../../$(id) before:exploit!'
 tmux -L "$SOCK" run-shell "$TL label '$p_on_split'"
@@ -183,6 +208,37 @@ tmux -L "$SOCK" run-shell "$TL compress '$p_on_split'"
 sleep 0.2
 [ -f "$f_split" ] || fail "compress touched active live log"
 [ -f "${lbl}.gz" ] || fail "compress skipped idle log"
+
+# Verify _preview works on compressed .log.gz files AND paths containing ':'
+prev_gz=$("$TL" _preview "${lbl}.gz:1:FINDING_42")
+printf '%s\n' "$prev_gz" | grep -q '^>     1 |' || fail "gz preview failed: $prev_gz"
+COLON_DIR="$TMP_ROOT/a:b"
+mkdir -p "$COLON_DIR"
+c_log="$COLON_DIR/tmux-colon-1-1-20261227T120000.log"
+printf 'first line\n12:34:56 COLON_HIT\nthird line\n' >"$c_log"
+prev_col=$("$TL" _preview "${c_log}:2:12:34:56 COLON_HIT")
+printf '%s\n' "$prev_col" | grep -q '^>     2 | 12:34:56 COLON_HIT' || fail "colon path preview failed: $prev_col"
+
+# Verify '~/' expansion does not create literal '~' directory in cwd
+HOME_SUB="$TMP_ROOT/fakehome"
+mkdir -p "$HOME_SUB"
+p_tilde=$(env -u TMUX -u TMUX_PANE tmux -L "$SOCK" new-session -d -P -F '#{pane_id}' -s tilde -x 80 -y 24)
+# shellcheck disable=SC2088
+tmux -L "$SOCK" set-option -t tilde "@logging-path" "~/tlog_test"
+# shellcheck disable=SC2088
+tmux -L "$SOCK" set-option -t tilde "@screen-capture-path" "~/tlog_test"
+HOME="$HOME_SUB" tmux -L "$SOCK" run-shell "HOME='$HOME_SUB' '$TL' screen '$p_tilde'"
+[ -d "$HOME_SUB/tlog_test" ] || fail "tilde path did not expand into HOME"
+[ ! -d "$PWD/~" ] || fail "literal ~ directory created in cwd!"
+
+# Verify multi-dir compress covers separate @screen-capture-path
+SNAP_DIR="$TMP_ROOT/sep_snaps"
+mkdir -p "$SNAP_DIR"
+tmux -L "$SOCK" set-option -t sec-recon "@screen-capture-path" "$SNAP_DIR"
+tmux -L "$SOCK" run-shell "$TL screen '$p_on_split'"
+tmux -L "$SOCK" run-shell "$TL compress '$p_on_split'"
+[ "$(find "$SNAP_DIR" -name '*.log.gz' | wc -l)" -eq 1 ] || fail "multi-dir compress missed separate @screen-capture-path"
+
 old="$LOG_AUTO/tmux-old-0-0-20200101T000000.log"
 echo "old" >"$old"; touch -d "30 days ago" "$old"
 tmux -L "$SOCK" set-option -t sec-recon "@tmux-log-retain-days" "14"
@@ -190,7 +246,7 @@ tmux -L "$SOCK" set-option -t sec-recon "@tmux-log-retain-max" "1"
 tmux -L "$SOCK" run-shell "$TL prune '$p_on_split'"
 [ -f "$f_split" ] || fail "prune deleted active live log"
 [ ! -e "$old" ] || fail "prune kept expired log"
-pass "label, copy, compress, and prune all verified"
+pass "label, copy, compress, .log.gz & ':' preview, '~/' expand, multi-dir, and prune verified"
 
 echo "=== 7. Rolling + output-only + stale-state-free toggle ==="
 ROLL_DIR="$TMP_ROOT/rolling"

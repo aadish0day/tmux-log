@@ -27,21 +27,22 @@ enabled_key() {
     [ -n "$1" ] && [ "$1" != "off" ]
 }
 
-# Collect prefix keys currently bound to something other than tmux-log
+# Collect prefix keys currently bound to something other than scripts/tmux-log
 held_keys() {
     tmux list-keys -T prefix 2>/dev/null | awk '
         {
             at = 2
-            if ($at == "-r") at++
-            if ($at == "-T") at += 2
+            while ($at == "-r" || $at == "-T") {
+                at += ($at == "-T") ? 2 : 1
+            }
             key = $at
             sub(/^\\/, "", key)
             rest = ""
             for (i = at + 1; i <= NF; i++) rest = rest " " $i
-            if (index(rest, "tmux-log") != 0) next
+            if (index(rest, "scripts/tmux-log") != 0) next
             # Allow M-p (screen capture) to replace tmux'\''s stock previous-window -a default
             if (key == "M-p" && rest ~ /^ *previous-window -a *$/) next
-            printf "%s ", key
+            print key
         }
     ' || true
 }
@@ -49,15 +50,20 @@ held_keys() {
 SKIPPED=""
 HELD=""
 
+# Exact line match (avoids globbing bugs when a key is '?', '*', or '[')
+is_held() {
+    local key="$1"
+    [ -n "$HELD" ] || return 1
+    awk -v k="$key" '$0 == k { found = 1; exit } END { exit !found }' <<<"$HELD"
+}
+
 can_bind() {
     local key="$1"
     enabled_key "$key" || return 1
-    case " ${HELD} " in
-    *" ${key} "*)
+    if is_held "$key"; then
         SKIPPED="${SKIPPED}${SKIPPED:+ }${key}"
         return 1
-        ;;
-    esac
+    fi
     return 0
 }
 

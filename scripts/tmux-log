@@ -5,7 +5,7 @@ umask 077
 # tmux-log: clean, secure, self-contained tmux pane logger.
 #
 # Usage:
-#   tmux-log <toggle|start|stop|window|tail|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]
+#   tmux-log <toggle|start|stop|window|session|tail|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
@@ -38,6 +38,14 @@ esc_tmux() {
 # Keep only safe filename characters [A-Za-z0-9._-]
 sanitize() {
     printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-\+/-/g; s/^[.-]*//; s/[.-]*$//'
+}
+
+# Portable file modification time in epoch seconds (GNU stat, BSD stat, python3 fallback)
+file_mtime() {
+    local path="$1"
+    stat -c '%Y' -- "$path" 2>/dev/null ||
+        stat -f '%m' -- "$path" 2>/dev/null ||
+        python3 -c 'import os, sys; print(int(os.path.getmtime(sys.argv[1])))' "$path"
 }
 
 # Look up session-local option first, then global option, then default
@@ -73,6 +81,26 @@ is_piping() {
     else
         [ "$(tmux display-message -p '#{pane_pipe}')" = "1" ]
     fi
+}
+
+# Match session name against a '|'-separated glob pattern list (e.g. '*-recon|*-exploit')
+session_matches_auto_pattern() {
+    local sess="$1" patterns="$2" pat
+    [ -n "$patterns" ] || return 1
+    local old_ifs="$IFS"
+    IFS='|'
+    for pat in $patterns; do
+        [ -n "$pat" ] || continue
+        # shellcheck disable=SC2254
+        case "$sess" in
+        $pat)
+            IFS="$old_ifs"
+            return 0
+            ;;
+        esac
+    done
+    IFS="$old_ifs"
+    return 1
 }
 
 # Avoid overwriting when two saves/logs happen within the same second
@@ -126,16 +154,20 @@ make_live_log_file() {
     fi
 }
 
-# Atomically filter and write a capture to $file (optional output-only mode)
+# Atomically filter and write a capture to $file (optional output-only & color modes)
 write_snapshot() {
-    local file="$1" dir tmp filtered output_only prompt_pat
+    local file="$1" dir tmp filtered output_only keep_color prompt_pat
     shift
     dir="${file%/*}"
     output_only=$(get_opt "@tmux-log-output-only" "0")
+    keep_color=$(get_opt "@tmux-log-color" "0")
     prompt_pat=$(get_opt "@tmux-log-prompt-pattern" "$DEFAULT_PROMPT_PATTERN")
     tmp=$(mktemp "${dir}/.tmux-log.XXXXXX")
 
-    if ! tmux capture-pane "${TOPT[@]}" "$@" >"$tmp"; then
+    local -a cap_args=("$@")
+    [ "$keep_color" = "1" ] && cap_args+=(-e)
+
+    if ! tmux capture-pane "${TOPT[@]}" "${cap_args[@]}" >"$tmp"; then
         rm -f "$tmp"
         return 1
     fi
@@ -158,6 +190,23 @@ write_snapshot() {
     mv -f "$filtered" "$file"
 }
 
+write_banner() {
+    local file="$1" kind="$2" iso sess win pane cwd
+    [ "$(get_opt "@tmux-log-banner" "1")" = "1" ] || return 0
+    iso=$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')
+    if [ "$kind" = "start" ]; then
+        sess=$(tmux display-message "${TOPT[@]}" -p '#{session_name}')
+        win=$(tmux display-message "${TOPT[@]}" -p '#{window_index}')
+        pane=$(tmux display-message "${TOPT[@]}" -p '#{pane_index}')
+        cwd=$(tmux display-message "${TOPT[@]}" -p '#{pane_current_path}')
+        printf '=== tmux-log started | %s | session=%s | pane=%s.%s | cwd=%s ===\n' \
+            "$iso" "$sess" "$win" "$pane" "$cwd" >>"$file"
+        chmod 600 "$file" 2>/dev/null || true
+    elif [ -f "$file" ]; then
+        printf '=== tmux-log ended | %s ===\n' "$iso" >>"$file"
+    fi
+}
+
 start_logging() {
     local override_dir="${1:-}"
     if is_piping; then
@@ -165,12 +214,17 @@ start_logging() {
         return 0
     fi
 
-    local file qfile py af pipe_cmd
+    local file qfile py af pipe_cmd filter_flags=""
     file=$(make_live_log_file "$override_dir")
     qfile=$(sq "$file")
 
+    [ "$(get_opt "@tmux-log-timestamps" "0")" = "1" ] && filter_flags="${filter_flags} --timestamps"
+    [ "$(get_opt "@tmux-log-redact" "0")" = "1" ] && filter_flags="${filter_flags} --redact"
+
+    write_banner "$file" "start"
+
     if [ -r "$FILTER_PY" ] && py=$(command -v python3 2>/dev/null); then
-        pipe_cmd="umask 077; exec $(sq "$py") -u $(sq "$FILTER_PY") >> ${qfile}"
+        pipe_cmd="umask 077; exec $(sq "$py") -u $(sq "$FILTER_PY")${filter_flags} >> ${qfile}"
     elif af=$(command -v ansifilter 2>/dev/null); then
         pipe_cmd="umask 077; exec sed -u 's/\x1B[=>]//g' | $(sq "$af") >> ${qfile}"
     else
@@ -184,12 +238,19 @@ start_logging() {
 }
 
 stop_logging() {
+    local file
     if ! is_piping; then
         tmux set-option -pqu "${TOPT[@]}" @tmux_log_file 2>/dev/null || true
         msg "Pane is not currently logging"
         return 0
     fi
+    file=$(tmux display-message "${TOPT[@]}" -p '#{@tmux_log_file}' 2>/dev/null || true)
     tmux pipe-pane "${TOPT[@]}"
+    if [ -n "$file" ]; then
+        # Brief pause so the closing filter process flushes its final buffer first
+        sleep 0.05
+        write_banner "$file" "end"
+    fi
     tmux set-option -pqu "${TOPT[@]}" @tmux_log_file 2>/dev/null || true
     msg "Ended logging"
 }
@@ -209,9 +270,9 @@ save_screen() {
     msg "Screen capture saved to ${file}"
 }
 
-log_window() {
-    local panes p started=0 skipped=0
-    panes=$(tmux list-panes "${TOPT[@]}" -F '#{pane_id}')
+log_panes_list() {
+    local scope="$1" list_cmd_flag="$2" panes p started=0 skipped=0
+    panes=$(tmux list-panes "$list_cmd_flag" "${TOPT[@]}" -F '#{pane_id}')
     for p in $panes; do
         if is_piping "$p"; then
             skipped=$((skipped + 1))
@@ -220,7 +281,7 @@ log_window() {
             started=$((started + 1))
         fi
     done
-    msg "Window logging: started ${started}, already on ${skipped}"
+    msg "${scope} logging: started ${started}, already on ${skipped}"
 }
 
 tail_log() {
@@ -253,8 +314,25 @@ is_active_log() {
     return 1
 }
 
+# Preview helper invoked by fzf --preview: shows +/-5 lines around match
+preview_match() {
+    local match="$1" file rest line
+    [ -n "$match" ] || return 0
+    file="${match%%:*}"
+    rest="${match#*:}"
+    line="${rest%%:*}"
+    if [[ "$line" =~ ^[0-9]+$ ]] && [ -f "$file" ]; then
+        awk -v target="$line" '
+            NR >= target - 5 && NR <= target + 5 {
+                mark = (NR == target) ? ">" : " "
+                printf "%s %5d | %s\n", mark, NR, $0
+            }
+        ' "$file"
+    fi
+}
+
 search_logs() {
-    local pattern="${1:-}" dir match file rest line pager results
+    local pattern="${1:-}" dir match file rest line pager results qself
     dir=$(get_log_dir "@logging-path")
 
     if ! command -v fzf >/dev/null 2>&1; then
@@ -285,7 +363,12 @@ search_logs() {
         return 0
     fi
 
-    match=$(printf '%s\n' "$results" | fzf --prompt="Search logs (${dir})> " --layout=reverse --border || true)
+    qself=$(sq "$SELF")
+    match=$(printf '%s\n' "$results" |
+        fzf --prompt="Search logs (${dir})> " \
+            --layout=reverse --border \
+            --preview "${qself} _preview {}" \
+            --preview-window='down:40%:wrap' || true)
     [ -n "$match" ] || return 0
 
     file="${match%%:*}"
@@ -294,15 +377,31 @@ search_logs() {
     pager="${PAGER:-less}"
 
     if [[ "$line" =~ ^[0-9]+$ ]] && [ -f "$file" ]; then
-        "$pager" "+${line}" -- "$file"
+        if [ "$pager" = "less" ]; then
+            "$pager" -R "+${line}" -- "$file"
+        else
+            "$pager" "+${line}" -- "$file"
+        fi
     fi
+}
+
+# Portable list of "<epoch_mtime> <path>" sorted oldest -> newest
+list_logs_by_mtime() {
+    local dir="$1" include_gz="${2:-0}" f mt
+    local -a patterns=(-name '*.log')
+    [ "$include_gz" = "1" ] && patterns=(-name '*.log' -o -name '*.log.gz')
+
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        mt=$(file_mtime "$f")
+        printf '%s %s\n' "$mt" "$f"
+    done < <(find "$dir" -maxdepth 1 -type f \( "${patterns[@]}" \) 2>/dev/null) | sort -n
 }
 
 copy_last_log() {
     local dir newest
     dir=$(get_log_dir "@logging-path")
-    newest=$(find "$dir" -maxdepth 1 -type f -name '*.log' -printf '%T@ %p\n' 2>/dev/null |
-        sort -n | tail -n 1 | cut -d' ' -f2- || true)
+    newest=$(list_logs_by_mtime "$dir" 0 | tail -n 1 | cut -d' ' -f2- || true)
 
     if [ -z "$newest" ]; then
         msg "No uncompressed logs in ${dir}"
@@ -373,8 +472,7 @@ prune_logs() {
             fi
         fi
         remaining+=("$path")
-    done < <(find "$dir" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.gz' \) -printf '%T@ %p\n' 2>/dev/null |
-        awk '{ printf "%d %s\n", $1, substr($0, index($0, " ") + 1) }' | sort -n)
+    done < <(list_logs_by_mtime "$dir" 1)
 
     if [ "$max" -gt 0 ] && [ "${#remaining[@]}" -gt "$max" ]; then
         local drop=$((${#remaining[@]} - max)) i
@@ -398,6 +496,7 @@ show_menu() {
     tmux display-menu -T "Logging" \
         "Toggle live log" P "run-shell \"${qself} toggle '${p}'\"" \
         "Log whole window" w "run-shell \"${qself} window '${p}'\"" \
+        "Log whole session" s "run-shell \"${qself} session '${p}'\"" \
         "Tail live log" t "run-shell \"${qself} tail '${p}'\"" \
         "" \
         "Save screen capture" p "run-shell \"${qself} screen '${p}'\"" \
@@ -427,14 +526,25 @@ stop)
     stop_logging
     ;;
 _auto)
-    # Called by after-new-window / after-split-window hooks
     [ -n "$TARGET_PANE" ] || exit 0
     if [ "$(get_opt "@tmux-log-auto" "0")" = "1" ]; then
         start_logging
+    else
+        sess=$(tmux display-message "${TOPT[@]}" -p '#{session_name}' 2>/dev/null || true)
+        auto_pat=$(tmux show-option -gqv "@tmux-log-auto-pattern" 2>/dev/null || true)
+        if [ -n "$sess" ] && session_matches_auto_pattern "$sess" "$auto_pat"; then
+            start_logging
+        fi
     fi
     ;;
+_preview)
+    preview_match "$TARGET_PANE"
+    ;;
 window)
-    log_window
+    log_panes_list "Window" ""
+    ;;
+session)
+    log_panes_list "Session" "-s"
     ;;
 tail)
     tail_log
@@ -473,7 +583,7 @@ clear)
     msg "Pane history cleared!"
     ;;
 *)
-    echo "Usage: $(basename "$0") <toggle|start|stop|window|tail|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]" >&2
+    echo "Usage: $(basename "$0") <toggle|start|stop|window|session|tail|screen|history|label|search|copy|compress|prune|menu|clear> [pane_id] [arg]" >&2
     exit 1
     ;;
 esac

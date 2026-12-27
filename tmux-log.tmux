@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 
 # TPM entrypoint for tmux-log.
-# Reads @tmux-log-*-key options (set to "off" or "" to disable a binding)
-# and installs optional @tmux-log-auto hooks for new windows/splits.
+# Reads @tmux-log-*-key options (set to "off" or "" to disable a binding),
+# skips keys already bound to unrelated commands (recording them in
+# @tmux_log_skipped_keys), and installs @tmux-log-auto / auto-pattern hooks.
 
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOL="$CURRENT_DIR/scripts/tmux-log"
@@ -26,9 +27,43 @@ enabled_key() {
     [ -n "$1" ] && [ "$1" != "off" ]
 }
 
-bind_cmd() {
+# Collect prefix keys currently bound to something other than tmux-log
+held_keys() {
+    tmux list-keys -T prefix 2>/dev/null | awk '
+        {
+            at = 2
+            if ($at == "-r") at++
+            if ($at == "-T") at += 2
+            key = $at
+            sub(/^\\/, "", key)
+            rest = ""
+            for (i = at + 1; i <= NF; i++) rest = rest " " $i
+            if (index(rest, "tmux-log") != 0) next
+            # Allow M-p (screen capture) to replace tmux'\''s stock previous-window -a default
+            if (key == "M-p" && rest ~ /^ *previous-window -a *$/) next
+            printf "%s ", key
+        }
+    ' || true
+}
+
+SKIPPED=""
+HELD=""
+
+can_bind() {
+    local key="$1"
+    enabled_key "$key" || return 1
+    case " ${HELD} " in
+    *" ${key} "*)
+        SKIPPED="${SKIPPED}${SKIPPED:+ }${key}"
+        return 1
+        ;;
+    esac
+    return 0
+}
+
+bind_run() {
     local key="$1" note="$2" cmd="$3"
-    enabled_key "$key" || return 0
+    can_bind "$key" || return 0
     tmux bind-key -N "$note" "$key" run-shell "$cmd" 2>/dev/null ||
         tmux bind-key "$key" run-shell "$cmd"
 }
@@ -36,6 +71,7 @@ bind_cmd() {
 main() {
     local qtool
     qtool=$(sq "$TOOL")
+    HELD=$(held_keys)
 
     local k_menu k_toggle k_window k_tail k_screen k_history k_label k_search k_clear
     k_menu=$(get_key "@tmux-log-menu-key" "M-l")
@@ -48,30 +84,37 @@ main() {
     k_search=$(get_key "@tmux-log-search-key" "M-/")
     k_clear=$(get_key "@tmux-log-clear-key" "M-c")
 
-    bind_cmd "$k_menu" "Logging menu" "${qtool} menu '#{pane_id}'"
-    bind_cmd "$k_toggle" "Toggle pane logging" "${qtool} toggle '#{pane_id}'"
-    bind_cmd "$k_window" "Log all panes in window" "${qtool} window '#{pane_id}'"
-    bind_cmd "$k_tail" "Tail pane live log" "${qtool} tail '#{pane_id}'"
-    bind_cmd "$k_screen" "Save pane screen capture" "${qtool} screen '#{pane_id}'"
-    bind_cmd "$k_history" "Save pane scrollback history" "${qtool} history '#{pane_id}'"
-    bind_cmd "$k_clear" "Clear pane scrollback history" "${qtool} clear '#{pane_id}'"
+    bind_run "$k_menu" "Logging menu" "${qtool} menu '#{pane_id}'"
+    bind_run "$k_toggle" "Toggle pane logging" "${qtool} toggle '#{pane_id}'"
+    bind_run "$k_window" "Log all panes in window" "${qtool} window '#{pane_id}'"
+    bind_run "$k_tail" "Tail pane live log" "${qtool} tail '#{pane_id}'"
+    bind_run "$k_screen" "Save pane screen capture" "${qtool} screen '#{pane_id}'"
+    bind_run "$k_history" "Save pane scrollback history" "${qtool} history '#{pane_id}'"
+    bind_run "$k_clear" "Clear pane scrollback history" "${qtool} clear '#{pane_id}'"
 
-    if enabled_key "$k_label"; then
+    if can_bind "$k_label"; then
         tmux bind-key -N "Save labeled history snapshot" "$k_label" \
             command-prompt -p "Snapshot label:" "set-option -gq @tmux_log_label %%% ; run-shell \"${qtool} label '#{pane_id}'\"" 2>/dev/null ||
             tmux bind-key "$k_label" \
                 command-prompt -p "Snapshot label:" "set-option -gq @tmux_log_label %%% ; run-shell \"${qtool} label '#{pane_id}'\""
     fi
 
-    if enabled_key "$k_search"; then
+    if can_bind "$k_search"; then
         tmux bind-key -N "Search tmux logs" "$k_search" \
             display-popup -b rounded -w 90% -h 80% -E "${qtool} search '#{pane_id}'" 2>/dev/null ||
             tmux bind-key "$k_search" \
                 display-popup -b rounded -w 90% -h 80% -E "${qtool} search '#{pane_id}'"
     fi
 
-    # Optional per-session auto-logging for new windows/splits when @tmux-log-auto is 1.
+    if [ -n "$SKIPPED" ]; then
+        tmux set-option -gq @tmux_log_skipped_keys "$SKIPPED"
+    else
+        tmux set-option -guq @tmux_log_skipped_keys 2>/dev/null || true
+    fi
+
+    # Optional per-session auto-logging when @tmux-log-auto is 1 or session matches @tmux-log-auto-pattern.
     # Uses hook index [90] so existing user hooks are left untouched.
+    tmux set-hook -g 'after-new-session[90]' "run-shell \"${qtool} _auto '#{pane_id}'\""
     tmux set-hook -g 'after-new-window[90]' "run-shell \"${qtool} _auto '#{pane_id}'\""
     tmux set-hook -g 'after-split-window[90]' "run-shell \"${qtool} _auto '#{pane_id}'\""
 }
